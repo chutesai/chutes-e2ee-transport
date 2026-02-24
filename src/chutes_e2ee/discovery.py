@@ -179,17 +179,43 @@ class DiscoveryManager:
         )
         resp.raise_for_status()
         data = resp.json()
-        instances = [
-            InstanceInfo(
-                instance_id=inst["instance_id"],
-                e2e_pubkey=inst["e2e_pubkey"],
-                nonces=list(inst["nonces"]),
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed /e2e/instances response: expected JSON object")
+
+        instances_data = data.get("instances")
+        if not isinstance(instances_data, list):
+            raise RuntimeError("Malformed /e2e/instances response: 'instances' must be a list")
+
+        instances: list[InstanceInfo] = []
+        for inst in instances_data:
+            if not isinstance(inst, dict):
+                raise RuntimeError("Malformed /e2e/instances response: instance entry must be an object")
+
+            instance_id = inst.get("instance_id")
+            e2e_pubkey = inst.get("e2e_pubkey")
+            nonces = inst.get("nonces")
+            if not isinstance(instance_id, str) or not instance_id:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'instance_id'")
+            if not isinstance(e2e_pubkey, str) or not e2e_pubkey:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'e2e_pubkey'")
+            if not isinstance(nonces, list) or not all(isinstance(n, str) for n in nonces):
+                raise RuntimeError("Malformed /e2e/instances response: 'nonces' must be list[str]")
+
+            instances.append(
+                InstanceInfo(
+                    instance_id=instance_id,
+                    e2e_pubkey=e2e_pubkey,
+                    nonces=list(nonces),
+                )
             )
-            for inst in data["instances"]
-        ]
+        nonce_expires_in = data.get("nonce_expires_in", 55)
+        try:
+            nonce_ttl = max(float(nonce_expires_in), 0.0)
+        except (TypeError, ValueError):
+            nonce_ttl = 55.0
         return DiscoveryResult(
             instances=instances,
-            nonce_expires_at=time.time() + data.get("nonce_expires_in", 55),
+            nonce_expires_at=time.time() + nonce_ttl,
         )
 
     # ------------------------------------------------------------------
@@ -287,17 +313,43 @@ class DiscoveryManager:
         )
         resp.raise_for_status()
         data = resp.json()
-        instances = [
-            InstanceInfo(
-                instance_id=inst["instance_id"],
-                e2e_pubkey=inst["e2e_pubkey"],
-                nonces=list(inst["nonces"]),
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed /e2e/instances response: expected JSON object")
+
+        instances_data = data.get("instances")
+        if not isinstance(instances_data, list):
+            raise RuntimeError("Malformed /e2e/instances response: 'instances' must be a list")
+
+        instances: list[InstanceInfo] = []
+        for inst in instances_data:
+            if not isinstance(inst, dict):
+                raise RuntimeError("Malformed /e2e/instances response: instance entry must be an object")
+
+            instance_id = inst.get("instance_id")
+            e2e_pubkey = inst.get("e2e_pubkey")
+            nonces = inst.get("nonces")
+            if not isinstance(instance_id, str) or not instance_id:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'instance_id'")
+            if not isinstance(e2e_pubkey, str) or not e2e_pubkey:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'e2e_pubkey'")
+            if not isinstance(nonces, list) or not all(isinstance(n, str) for n in nonces):
+                raise RuntimeError("Malformed /e2e/instances response: 'nonces' must be list[str]")
+
+            instances.append(
+                InstanceInfo(
+                    instance_id=instance_id,
+                    e2e_pubkey=e2e_pubkey,
+                    nonces=list(nonces),
+                )
             )
-            for inst in data["instances"]
-        ]
+        nonce_expires_in = data.get("nonce_expires_in", 55)
+        try:
+            nonce_ttl = max(float(nonce_expires_in), 0.0)
+        except (TypeError, ValueError):
+            nonce_ttl = 55.0
         return DiscoveryResult(
             instances=instances,
-            nonce_expires_at=time.time() + data.get("nonce_expires_in", 55),
+            nonce_expires_at=time.time() + nonce_ttl,
         )
 
     @staticmethod
