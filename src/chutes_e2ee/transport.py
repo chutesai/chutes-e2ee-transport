@@ -34,7 +34,12 @@ _DEFAULT_API_BASE = "https://api.chutes.dev"
 
 def _extract_json_body(request: httpx.Request) -> dict | None:
     """Try to parse the request body as JSON."""
-    body = request.content
+    try:
+        body = request.content
+    except httpx.RequestNotRead:
+        # Streaming request body that has not been buffered; treat as non-JSON
+        # and pass through untouched.
+        return None
     if not body:
         return None
     try:
