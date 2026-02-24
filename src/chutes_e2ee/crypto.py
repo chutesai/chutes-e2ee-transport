@@ -5,6 +5,7 @@ ML-KEM-768 + HKDF-SHA256 + ChaCha20-Poly1305 helpers for Chutes E2EE encryption.
 from __future__ import annotations
 
 import base64
+import binascii
 import gzip
 import json
 import os
@@ -23,6 +24,10 @@ TAG_SIZE = 16
 INFO_REQ = b"e2e-req-v1"
 INFO_RESP = b"e2e-resp-v1"
 INFO_STREAM = b"e2e-stream-v1"
+NONCE_SIZE = 12
+
+MIN_RESPONSE_BLOB_SIZE = MLKEM_CT_SIZE + NONCE_SIZE + TAG_SIZE
+MIN_STREAM_CHUNK_SIZE = NONCE_SIZE + TAG_SIZE
 
 
 def derive_key(shared_secret: bytes, mlkem_ct: bytes, info: bytes) -> bytes:
@@ -57,14 +62,17 @@ def build_e2ee_request(e2e_pubkey_b64: str, payload: dict) -> E2EERequestResult:
     """
     response_pk, response_sk = mlkem_generate_keypair()
 
-    e2e_pubkey = base64.b64decode(e2e_pubkey_b64)
+    try:
+        e2e_pubkey = base64.b64decode(e2e_pubkey_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 chute E2EE public key") from exc
     mlkem_ct, shared_secret = mlkem_encrypt(e2e_pubkey)
     sym_key = derive_key(shared_secret, mlkem_ct, INFO_REQ)
 
     payload_with_pk = {**payload, "e2e_response_pk": base64.b64encode(response_pk).decode()}
     compressed = gzip.compress(json.dumps(payload_with_pk).encode())
 
-    nonce = os.urandom(12)
+    nonce = os.urandom(NONCE_SIZE)
     ciphertext, tag = chacha_encrypt(sym_key, nonce, compressed)
     blob = mlkem_ct + nonce + ciphertext + tag
 
@@ -73,9 +81,15 @@ def build_e2ee_request(e2e_pubkey_b64: str, payload: dict) -> E2EERequestResult:
 
 def decrypt_response(response_blob: bytes, response_sk: bytes) -> dict:
     """Decrypt a non-streaming E2EE response blob."""
+    if len(response_blob) < MIN_RESPONSE_BLOB_SIZE:
+        raise ValueError(
+            f"Encrypted response is too short: got {len(response_blob)} bytes, "
+            f"expected at least {MIN_RESPONSE_BLOB_SIZE}"
+        )
+
     mlkem_ct = response_blob[:MLKEM_CT_SIZE]
-    nonce = response_blob[MLKEM_CT_SIZE : MLKEM_CT_SIZE + 12]
-    ciphertext = response_blob[MLKEM_CT_SIZE + 12 : -TAG_SIZE]
+    nonce = response_blob[MLKEM_CT_SIZE : MLKEM_CT_SIZE + NONCE_SIZE]
+    ciphertext = response_blob[MLKEM_CT_SIZE + NONCE_SIZE : -TAG_SIZE]
     tag = response_blob[-TAG_SIZE:]
 
     shared_secret = mlkem_decrypt(response_sk, mlkem_ct)
@@ -86,15 +100,28 @@ def decrypt_response(response_blob: bytes, response_sk: bytes) -> dict:
 
 def decrypt_stream_init(response_sk: bytes, mlkem_ct_b64: str) -> bytes:
     """Decrypt the e2e_init event to derive the stream symmetric key."""
-    mlkem_ct = base64.b64decode(mlkem_ct_b64)
+    try:
+        mlkem_ct = base64.b64decode(mlkem_ct_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 e2e_init payload") from exc
     shared_secret = mlkem_decrypt(response_sk, mlkem_ct)
     return derive_key(shared_secret, mlkem_ct, INFO_STREAM)
 
 
 def decrypt_stream_chunk(enc_chunk_b64: str, stream_key: bytes) -> str:
     """Decrypt a single E2EE streaming chunk."""
-    raw = base64.b64decode(enc_chunk_b64)
-    nonce = raw[:12]
-    ciphertext = raw[12:-TAG_SIZE]
+    try:
+        raw = base64.b64decode(enc_chunk_b64, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError("Invalid base64 e2e stream chunk") from exc
+
+    if len(raw) < MIN_STREAM_CHUNK_SIZE:
+        raise ValueError(
+            f"Encrypted stream chunk is too short: got {len(raw)} bytes, "
+            f"expected at least {MIN_STREAM_CHUNK_SIZE}"
+        )
+
+    nonce = raw[:NONCE_SIZE]
+    ciphertext = raw[NONCE_SIZE:-TAG_SIZE]
     tag = raw[-TAG_SIZE:]
     return chacha_decrypt(stream_key, nonce, ciphertext, tag).decode()

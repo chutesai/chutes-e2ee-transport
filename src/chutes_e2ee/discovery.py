@@ -4,6 +4,7 @@ Instance discovery, nonce management, and model-name resolution for Chutes E2EE.
 
 from __future__ import annotations
 
+import asyncio
 import threading
 import time
 from dataclasses import dataclass, field
@@ -34,9 +35,9 @@ class _CachedNonces:
 
     def take_nonce(self) -> tuple[InstanceInfo, str] | None:
         """Consume one nonce, returning (instance, nonce) or None if exhausted/expired."""
-        if time.time() >= self.expires_at:
-            return None
         with self._lock:
+            if time.time() >= self.expires_at:
+                return None
             for inst in self.instances:
                 if inst.nonces:
                     return inst, inst.nonces.pop(0)
@@ -65,11 +66,18 @@ class DiscoveryManager:
         # chute_id -> _CachedNonces
         self._nonce_cache: dict[str, _CachedNonces] = {}
         self._cache_lock = threading.Lock()
+        self._nonce_fetch_locks: dict[str, threading.Lock] = {}
+        self._nonce_fetch_locks_lock = threading.Lock()
+
+        self._async_nonce_fetch_locks: dict[str, asyncio.Lock] = {}
+        self._async_nonce_fetch_locks_lock = threading.Lock()
 
         # model_name -> chute_id (populated lazily from /v1/models)
         self._model_map: dict[str, str] = {}
         self._model_map_loaded_at: float = 0
         self._model_map_lock = threading.Lock()
+        self._async_model_map_lock: asyncio.Lock | None = None
+        self._async_model_map_lock_init_lock = threading.Lock()
         self._MODEL_MAP_TTL = 300  # refresh every 5 min
 
     # ------------------------------------------------------------------
@@ -139,21 +147,29 @@ class DiscoveryManager:
             if result:
                 return result
 
-        discovery = self._fetch_instances(chute_id, client)
-        cached = _CachedNonces(
-            instances=discovery.instances,
-            expires_at=discovery.nonce_expires_at,
-        )
-        with self._cache_lock:
-            self._nonce_cache[chute_id] = cached
+        with self._get_nonce_fetch_lock(chute_id):
+            with self._cache_lock:
+                cached = self._nonce_cache.get(chute_id)
+            if cached and not cached.expired:
+                result = cached.take_nonce()
+                if result:
+                    return result
 
-        result = cached.take_nonce()
-        if not result:
-            raise RuntimeError(
-                f"No nonces available for chute {chute_id}. "
-                "The chute may have no active E2EE-capable instances."
+            discovery = self._fetch_instances(chute_id, client)
+            cached = _CachedNonces(
+                instances=discovery.instances,
+                expires_at=discovery.nonce_expires_at,
             )
-        return result
+            with self._cache_lock:
+                self._nonce_cache[chute_id] = cached
+
+            result = cached.take_nonce()
+            if not result:
+                raise RuntimeError(
+                    f"No nonces available for chute {chute_id}. "
+                    "The chute may have no active E2EE-capable instances."
+                )
+            return result
 
     def _fetch_instances(self, chute_id: str, client: httpx.Client) -> DiscoveryResult:
         resp = client.get(
@@ -163,17 +179,43 @@ class DiscoveryManager:
         )
         resp.raise_for_status()
         data = resp.json()
-        instances = [
-            InstanceInfo(
-                instance_id=inst["instance_id"],
-                e2e_pubkey=inst["e2e_pubkey"],
-                nonces=list(inst["nonces"]),
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed /e2e/instances response: expected JSON object")
+
+        instances_data = data.get("instances")
+        if not isinstance(instances_data, list):
+            raise RuntimeError("Malformed /e2e/instances response: 'instances' must be a list")
+
+        instances: list[InstanceInfo] = []
+        for inst in instances_data:
+            if not isinstance(inst, dict):
+                raise RuntimeError("Malformed /e2e/instances response: instance entry must be an object")
+
+            instance_id = inst.get("instance_id")
+            e2e_pubkey = inst.get("e2e_pubkey")
+            nonces = inst.get("nonces")
+            if not isinstance(instance_id, str) or not instance_id:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'instance_id'")
+            if not isinstance(e2e_pubkey, str) or not e2e_pubkey:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'e2e_pubkey'")
+            if not isinstance(nonces, list) or not all(isinstance(n, str) for n in nonces):
+                raise RuntimeError("Malformed /e2e/instances response: 'nonces' must be list[str]")
+
+            instances.append(
+                InstanceInfo(
+                    instance_id=instance_id,
+                    e2e_pubkey=e2e_pubkey,
+                    nonces=list(nonces),
+                )
             )
-            for inst in data["instances"]
-        ]
+        nonce_expires_in = data.get("nonce_expires_in", 55)
+        try:
+            nonce_ttl = max(float(nonce_expires_in), 0.0)
+        except (TypeError, ValueError):
+            nonce_ttl = 55.0
         return DiscoveryResult(
             instances=instances,
-            nonce_expires_at=time.time() + data.get("nonce_expires_in", 55),
+            nonce_expires_at=time.time() + nonce_ttl,
         )
 
     # ------------------------------------------------------------------
@@ -205,21 +247,26 @@ class DiscoveryManager:
         now = time.time()
         if now - self._model_map_loaded_at < self._MODEL_MAP_TTL:
             return
-        resp = await client.get(
-            f"{self._api_base}/v1/models",
-            headers=self._auth_headers,
-            timeout=15,
-        )
-        resp.raise_for_status()
-        data = resp.json().get("data", [])
-        new_map: dict[str, str] = {}
-        for entry in data:
-            model_id = entry.get("id")
-            chute_id = entry.get("chute_id")
-            if model_id and chute_id:
-                new_map[model_id] = chute_id
-        self._model_map = new_map
-        self._model_map_loaded_at = time.time()
+        async with self._get_async_model_map_lock():
+            now = time.time()
+            if now - self._model_map_loaded_at < self._MODEL_MAP_TTL:
+                return
+
+            resp = await client.get(
+                f"{self._api_base}/v1/models",
+                headers=self._auth_headers,
+                timeout=15,
+            )
+            resp.raise_for_status()
+            data = resp.json().get("data", [])
+            new_map: dict[str, str] = {}
+            for entry in data:
+                model_id = entry.get("id")
+                chute_id = entry.get("chute_id")
+                if model_id and chute_id:
+                    new_map[model_id] = chute_id
+            self._model_map = new_map
+            self._model_map_loaded_at = time.time()
 
     async def get_nonce_async(
         self, chute_id: str, client: httpx.AsyncClient
@@ -232,21 +279,29 @@ class DiscoveryManager:
             if result:
                 return result
 
-        discovery = await self._fetch_instances_async(chute_id, client)
-        cached = _CachedNonces(
-            instances=discovery.instances,
-            expires_at=discovery.nonce_expires_at,
-        )
-        with self._cache_lock:
-            self._nonce_cache[chute_id] = cached
+        async with self._get_async_nonce_fetch_lock(chute_id):
+            with self._cache_lock:
+                cached = self._nonce_cache.get(chute_id)
+            if cached and not cached.expired:
+                result = cached.take_nonce()
+                if result:
+                    return result
 
-        result = cached.take_nonce()
-        if not result:
-            raise RuntimeError(
-                f"No nonces available for chute {chute_id}. "
-                "The chute may have no active E2EE-capable instances."
+            discovery = await self._fetch_instances_async(chute_id, client)
+            cached = _CachedNonces(
+                instances=discovery.instances,
+                expires_at=discovery.nonce_expires_at,
             )
-        return result
+            with self._cache_lock:
+                self._nonce_cache[chute_id] = cached
+
+            result = cached.take_nonce()
+            if not result:
+                raise RuntimeError(
+                    f"No nonces available for chute {chute_id}. "
+                    "The chute may have no active E2EE-capable instances."
+                )
+            return result
 
     async def _fetch_instances_async(
         self, chute_id: str, client: httpx.AsyncClient
@@ -258,17 +313,43 @@ class DiscoveryManager:
         )
         resp.raise_for_status()
         data = resp.json()
-        instances = [
-            InstanceInfo(
-                instance_id=inst["instance_id"],
-                e2e_pubkey=inst["e2e_pubkey"],
-                nonces=list(inst["nonces"]),
+        if not isinstance(data, dict):
+            raise RuntimeError("Malformed /e2e/instances response: expected JSON object")
+
+        instances_data = data.get("instances")
+        if not isinstance(instances_data, list):
+            raise RuntimeError("Malformed /e2e/instances response: 'instances' must be a list")
+
+        instances: list[InstanceInfo] = []
+        for inst in instances_data:
+            if not isinstance(inst, dict):
+                raise RuntimeError("Malformed /e2e/instances response: instance entry must be an object")
+
+            instance_id = inst.get("instance_id")
+            e2e_pubkey = inst.get("e2e_pubkey")
+            nonces = inst.get("nonces")
+            if not isinstance(instance_id, str) or not instance_id:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'instance_id'")
+            if not isinstance(e2e_pubkey, str) or not e2e_pubkey:
+                raise RuntimeError("Malformed /e2e/instances response: missing 'e2e_pubkey'")
+            if not isinstance(nonces, list) or not all(isinstance(n, str) for n in nonces):
+                raise RuntimeError("Malformed /e2e/instances response: 'nonces' must be list[str]")
+
+            instances.append(
+                InstanceInfo(
+                    instance_id=instance_id,
+                    e2e_pubkey=e2e_pubkey,
+                    nonces=list(nonces),
+                )
             )
-            for inst in data["instances"]
-        ]
+        nonce_expires_in = data.get("nonce_expires_in", 55)
+        try:
+            nonce_ttl = max(float(nonce_expires_in), 0.0)
+        except (TypeError, ValueError):
+            nonce_ttl = 55.0
         return DiscoveryResult(
             instances=instances,
-            nonce_expires_at=time.time() + data.get("nonce_expires_in", 55),
+            nonce_expires_at=time.time() + nonce_ttl,
         )
 
     @staticmethod
@@ -281,3 +362,25 @@ class DiscoveryManager:
             return len(s) == 36
         except ValueError:
             return False
+
+    def _get_nonce_fetch_lock(self, chute_id: str) -> threading.Lock:
+        with self._nonce_fetch_locks_lock:
+            lock = self._nonce_fetch_locks.get(chute_id)
+            if lock is None:
+                lock = threading.Lock()
+                self._nonce_fetch_locks[chute_id] = lock
+            return lock
+
+    def _get_async_nonce_fetch_lock(self, chute_id: str) -> asyncio.Lock:
+        with self._async_nonce_fetch_locks_lock:
+            lock = self._async_nonce_fetch_locks.get(chute_id)
+            if lock is None:
+                lock = asyncio.Lock()
+                self._async_nonce_fetch_locks[chute_id] = lock
+            return lock
+
+    def _get_async_model_map_lock(self) -> asyncio.Lock:
+        with self._async_model_map_lock_init_lock:
+            if self._async_model_map_lock is None:
+                self._async_model_map_lock = asyncio.Lock()
+            return self._async_model_map_lock

@@ -34,7 +34,12 @@ _DEFAULT_API_BASE = "https://api.chutes.dev"
 
 def _extract_json_body(request: httpx.Request) -> dict | None:
     """Try to parse the request body as JSON."""
-    body = request.content
+    try:
+        body = request.content
+    except httpx.RequestNotRead:
+        # Streaming request body that has not been buffered; treat as non-JSON
+        # and pass through untouched.
+        return None
     if not body:
         return None
     try:
@@ -134,13 +139,21 @@ def _process_sse_line(
     stream_key = stream_key_holder[0]
 
     if "e2e_init" in event:
-        stream_key_holder[0] = decrypt_stream_init(response_sk, event["e2e_init"])
+        try:
+            stream_key_holder[0] = decrypt_stream_init(response_sk, event["e2e_init"])
+        except (TypeError, ValueError) as exc:
+            error_data = json.dumps({"error": {"message": str(exc)}})
+            yield f"data: {error_data}\n\n".encode()
 
     elif "e2e" in event:
         if stream_key is None:
             raise RuntimeError("Received e2e chunk before e2e_init")
-        decrypted = decrypt_stream_chunk(event["e2e"], stream_key)
-        yield f"{decrypted}\n\n".encode()
+        try:
+            decrypted = decrypt_stream_chunk(event["e2e"], stream_key)
+            yield f"{decrypted}\n\n".encode()
+        except (TypeError, ValueError) as exc:
+            error_data = json.dumps({"error": {"message": str(exc)}})
+            yield f"data: {error_data}\n\n".encode()
 
     elif "usage" in event:
         # Usage events are plaintext — pass through as-is.
